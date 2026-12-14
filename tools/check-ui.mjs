@@ -36,7 +36,7 @@ for (const [k, v] of Object.entries(info)) console.log('  ' + k + ':', v);
 console.log('\n=== 控制台错误 ===');
 console.log(errors.length ? errors.slice(0, 5).join('\n') : '  无');
 
-await page.screenshot({ path: 'D:/WorkBuddy/2026-10-27-21-19-30/office-copilot/ui-settings.png' });
+await page.screenshot({ path: 'D:/Tools/office-page/ui-settings.png' });
 console.log('\n截图: ui-settings.png');
 
 // 关掉设置，截主界面
@@ -45,7 +45,7 @@ await page.evaluate(() => {
   document.getElementById('drawer-mask').hidden = true;
 });
 await page.waitForTimeout(300);
-await page.screenshot({ path: 'D:/WorkBuddy/2026-10-27-21-19-30/office-copilot/ui-main.png' });
+await page.screenshot({ path: 'D:/Tools/office-page/ui-main.png' });
 console.log('截图: ui-main.png');
 
 // 测一下 markdown 渲染

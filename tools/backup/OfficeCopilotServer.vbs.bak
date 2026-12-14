@@ -8,10 +8,10 @@ Dim sh, fso, projDir, nodeExe, cmd
 Set sh = CreateObject("WScript.Shell")
 Set fso = CreateObject("Scripting.FileSystemObject")
 
-projDir = "D:\WorkBuddy\2026-10-27-21-19-30\office-copilot"
+projDir = "D:\Tools\office-page"
 
 ' 固定用扩展自带的 Node，避免 PATH 变化导致启动失败
-nodeExe = "C:\Users\rwzz1\.workbuddy\binaries\node\versions\22.22.2-6\node.exe"
+nodeExe = "C:\Users\rwzz1\.workbuddy\binaries\node\versions\22.23.4-6\node.exe"
 If Not fso.FileExists(nodeExe) Then nodeExe = "node"
 
 If Not fso.FolderExists(projDir) Then WScript.Quit 0

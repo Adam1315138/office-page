@@ -41,8 +41,8 @@
     stream: true,
     maxChars: 20000,
     searchBase: 'http://localhost:3000',
-    // 搜索源：'auto' 用免费内置；也可选 tavily/serper/brave/exa/custom 并配 key
-    searchProvider: 'auto',
+    // 搜索源：默认复用模型 Key 调 DeepSeek 官方搜索；也可选 auto（免费内置）或其它商业源
+    searchProvider: 'deepseek',
     searchKey: '',
     // 模型请求是否经本地服务转发（模型 API 不支持 CORS 时用）
     useProxy: false,
@@ -51,7 +51,7 @@
 
   /** 服务没起时的兜底列表（正常应该从 /api/search-providers 拉） */
   const FALLBACK_PROVIDERS = [
-    { id: 'auto', label: '自动（免费内置，无需 Key）', needsKey: false },
+    { id: 'deepseek', label: 'DeepSeek 搜索（官方，复用模型 Key）', needsKey: false, usesModelKey: true, keyHint: '复用上面的模型 API Key（Base URL 需要是 api.deepseek.com）' },
     { id: 'bing', label: '必应（免费，抓页面）', needsKey: false },
     { id: 'duckduckgo', label: 'DuckDuckGo（免费，抓页面）', needsKey: false },
     { id: 'tavily', label: 'Tavily（需 Key）', needsKey: true, keyHint: 'https://tavily.com 申请' },
@@ -138,9 +138,23 @@
     updateProviderUI();
   }
 
+  function providerInfoById(id) {
+    return providerList.find((p) => p.id === (id || 'auto')) || { id: id || 'auto', needsKey: false, usesModelKey: false };
+  }
+
   function currentProviderInfo() {
     const id = $('set-searchprovider').value;
-    return providerList.find((p) => p.id === id) || { id: 'auto', needsKey: false };
+    return providerInfoById(id);
+  }
+
+  /** 当前模型 Base URL 是否是 DeepSeek 官方（只有官方域名才允许复用模型 Key） */
+  function isDeepSeekBase(url) {
+    try {
+      const host = new URL(String(url || '').trim()).hostname.toLowerCase();
+      return host === 'deepseek.com' || host.endsWith('.deepseek.com');
+    } catch (e) {
+      return false;
+    }
   }
 
   function updateProviderUI() {
@@ -151,7 +165,16 @@
 
     if (info.id === 'auto') {
       keyField.hidden = true;
-      hint.textContent = '默认服务端抓必应，失败自动换 DuckDuckGo，不需要任何 Key';
+      hint.textContent = '服务端并发抓 360 / 必应 RSS / 必应 / DuckDuckGo，不需要任何 Key';
+      return;
+    }
+
+    if (info.usesModelKey) {
+      keyField.hidden = true;
+      const base = ($('set-baseurl') && $('set-baseurl').value) || state.settings.baseUrl;
+      hint.textContent = isDeepSeekBase(base)
+        ? '复用上面的模型 API Key，不用另填。搜索和抓取走 DeepSeek 官方接口，按成功请求计费'
+        : '当前 Base URL 不是 api.deepseek.com，无法复用模型 Key；请改 Base URL 或换搜索源';
       return;
     }
 
@@ -412,22 +435,26 @@
     container.appendChild(line);
   }
 
-  /** 搜索失败时的提示行：带一个"去设置 Key"的按钮，省得用户不知道怎么办 */
-  function toolLineWithFix(container, text) {
+  /** 搜索失败时的提示行：带一个打开联网设置的按钮，省得用户不知道怎么办 */
+  function toolLineWithFix(container, text, fixLabel) {
     toolLine(container, text, false);
     const btn = document.createElement('button');
     btn.className = 'tool-fix';
-    btn.textContent = '去填搜索 Key';
+    btn.textContent = fixLabel || '打开联网设置';
     btn.addEventListener('click', () => {
       openDrawer();
       const sel = $('set-searchprovider');
-      if (sel && sel.value === 'auto') {
+      if (sel && sel.value === 'auto' && btn.textContent === '去填搜索 Key') {
         // 直接跳到最可能可用的源
         sel.value = 'tavily';
         sel.dispatchEvent(new Event('change'));
       }
-      const keyBox = $('set-searchkey');
-      if (keyBox) keyBox.focus();
+      if (btn.textContent === '去填搜索 Key') {
+        const keyBox = $('set-searchkey');
+        if (keyBox) keyBox.focus();
+      } else if (sel) {
+        sel.focus();
+      }
     });
     container.appendChild(btn);
   }
@@ -531,7 +558,7 @@
     '上下文可能包含这几块（没有的就是没有，不要假设它存在）：',
     '- <selection>：用户当前选中的原文',
     '- <document>：整篇文档',
-    '- <search>：联网检索到的网页摘要',
+    '- <search>：联网检索到的网页摘要与正文',
     '关于检索的两条硬规则：',
     '1. 上下文里没有 <search> 块时，说明这次没检索到东西。需要说明就直说「这次没搜到结果」，不要写「无 <search> 内容」这种把内部标记暴露给用户的话，也不要把检索失败说成用户的问题。',
     '2. 有 <search> 时优先用它，并用 [1][2] 标注，不要把检索结果和自己的记忆混在一起说。',
@@ -564,6 +591,28 @@
     if (documentText) parts.push('<document>\n' + documentText + '\n</document>');
     if (searchText) parts.push('<search>\n' + searchText + '\n</search>');
     return parts.join('\n\n');
+  }
+
+  /** 提取用户问题里的 HTTP(S) 链接，最多抓 3 个 */
+  function extractUrls(text) {
+    const found = String(text || '').match(/https?:\/\/[^\s<>"'`]+/gi) || [];
+    const urls = [];
+    for (const raw of found) {
+      const cleaned = raw.replace(/[.,;:!?)\]}>，。；：！？）】]+$/g, '');
+      try {
+        const u = new URL(cleaned);
+        if (!/^https?:$/.test(u.protocol)) continue;
+      } catch (e) {
+        continue;
+      }
+      if (!urls.includes(cleaned)) urls.push(cleaned);
+    }
+    return urls.slice(0, 3);
+  }
+
+  function clampText(value, max) {
+    const chars = Array.from(String(value || ''));
+    return chars.length > max ? chars.slice(0, max).join('') : chars.join('');
   }
 
   /* ------------------------------------------------------------------ */
@@ -606,27 +655,87 @@
       let searchText = '';
       let sources = [];
       if (el.allowSearch.checked) {
+        const provider = state.settings.searchProvider || 'auto';
+        const providerInfo = providerInfoById(provider);
+        // DeepSeek 搜索复用模型 API Key；其它源用单独填的搜索 Key。
+        // 只有 Base URL 是 DeepSeek 官方域名时才允许复用，避免把别家的 Key 发给 DeepSeek。
+        const searchKey = providerInfo.usesModelKey
+          ? (isDeepSeekBase(state.settings.baseUrl) ? state.settings.apiKey : '')
+          : state.settings.searchKey;
+
         const dom = addAssistant();
-        toolLine(dom.toolBox, '正在联网检索「' + text.slice(0, 24) + '」', true);
         let searchFailed = false;
         try {
-          const out = await AI.search(text, state.settings.searchBase, {
-            provider: state.settings.searchProvider,
-            key: state.settings.searchKey
-          });
-          if (out.results && out.results.length) {
-            searchText = AI.formatSearchResults(out.results);
-            sources = out.results;
-            toolLine(dom.toolBox, '检索到 ' + out.results.length + ' 条结果（' + out.provider + '）', false);
+          const combined = [];
+          const errors = [];
+          let fetched = 0;
+          let searched = 0;
+          let searchProviderShown = provider;
+
+          // DeepSeek Fetch：用户问题里贴的链接直接抓正文
+          if (providerInfo.usesModelKey) {
+            const urls = extractUrls(text);
+            if (urls.length) {
+              toolLine(dom.toolBox, '正在抓取链接（DeepSeek）…', true);
+              for (const link of urls) {
+                try {
+                  const page = await AI.fetchUrl(link, state.settings.searchBase, { key: searchKey });
+                  const content = clampText(page.content, 4000);
+                  if (!content) {
+                    errors.push('抓取 ' + link + '：没有正文');
+                    continue;
+                  }
+                  combined.push({ title: page.title || link, url: link, content });
+                  fetched += 1;
+                } catch (err) {
+                  errors.push('抓取 ' + link + '：' + (err && err.message ? err.message : String(err)));
+                }
+              }
+            }
+          }
+
+          toolLine(dom.toolBox, '正在联网检索「' + text.slice(0, 24) + '」', true);
+          try {
+            const out = await AI.search(text, state.settings.searchBase, {
+              provider,
+              key: searchKey
+            });
+            if (out.results && out.results.length) {
+              searched = out.results.length;
+              searchProviderShown = out.provider || provider;
+              for (const r of out.results) {
+                if (!r || !r.url) continue;
+                if (combined.some((x) => x.url === r.url)) continue;
+                combined.push(r);
+              }
+            } else if (out.errors && out.errors.length) {
+              errors.push(...out.errors);
+            }
+          } catch (err) {
+            errors.push('搜索：' + (err && err.message ? err.message : String(err)));
+          }
+
+          if (combined.length) {
+            searchText = AI.formatSearchResults(combined);
+            sources = combined;
+            const parts = [];
+            if (fetched) parts.push('抓取 ' + fetched + ' 个链接（DeepSeek）');
+            if (searched) parts.push('检索到 ' + searched + ' 条结果（' + searchProviderShown + '）');
+            toolLine(dom.toolBox, parts.join(' · '), false);
           } else {
             // 把真实的失败原因亮出来——不然用户只看到"没搜到"，不知道是网络还是源挂了
-            const why = (out.errors && out.errors.length) ? out.errors.join('；') : '所有搜索源都没有返回结果';
-            toolLineWithFix(dom.toolBox, '没搜到结果：' + String(why).slice(0, 130)
-              + '。免费源被风控时可填一个搜索 Key 永久解决');
+            const why = errors.length ? errors.join('；') : '所有搜索源都没有返回结果';
+            const advice = providerInfo.usesModelKey
+              ? '请检查模型 API Key、Base URL（需要 api.deepseek.com/v1）和余额，或在设置里换一个搜索源'
+              : (providerInfo.needsKey ? '请检查搜索 Key 是否正确' : '免费源被风控时可在设置里填一个搜索 Key 永久解决');
+            toolLineWithFix(dom.toolBox, '没搜到结果：' + String(why).slice(0, 110) + '。' + advice,
+              providerInfo.usesModelKey ? '检查联网设置'
+                : (providerInfo.needsKey || provider === 'auto' ? '去填搜索 Key' : '打开联网设置'));
             searchFailed = true;
           }
         } catch (err) {
-          toolLineWithFix(dom.toolBox, '搜索服务不可用：' + (err && err.message ? err.message : String(err)));
+          toolLineWithFix(dom.toolBox, '搜索服务不可用：' + (err && err.message ? err.message : String(err)),
+            '打开联网设置');
           searchFailed = true;
         }
         // 成功才把这条临时提示删掉；失败要留着，让用户看到原因和修复入口
@@ -861,6 +970,7 @@
 
     // 切换搜索源时，动态显示 key 输入框
     $('set-searchprovider').addEventListener('change', updateProviderUI);
+    $('set-baseurl').addEventListener('input', updateProviderUI);
     $('btn-check-providers').addEventListener('click', runProviderCheck);
 
     document.addEventListener('keydown', (e) => {

@@ -1,8 +1,8 @@
 /**
  * AI 调用层：DeepSeek / 任意 OpenAI 兼容接口 + 内置搜索
  *
- * 搜索走本地服务的 /api/search（服务端抓取，不受浏览器跨域限制），
- * 所以用户只需要一个模型 API key，搜索零配置。
+ * 搜索默认走 DeepSeek 官方 Search API（复用模型 API key），
+ * 也支持本地服务的 /api/search（免费抓取源/商业 API，不受浏览器跨域限制）。
  */
 
 (function () {
@@ -14,6 +14,24 @@
     u = u.replace(/\/+$/, '');
     u = u.replace(/\/chat\/completions$/, '');
     return u;
+  }
+
+  const DEEPSEEK_SEARCH_URL = 'https://api.deepseek.com/v1/tools/search';
+  const DEEPSEEK_FETCH_URL = 'https://api.deepseek.com/v1/tools/fetch';
+
+  function clampChars(value, max) {
+    const chars = Array.from(String(value || ''));
+    return chars.length > max ? chars.slice(0, max).join('') : chars.join('');
+  }
+
+  async function readErrorDetail(res, label) {
+    const text = await res.text().catch(() => '');
+    let detail = text.slice(0, 200);
+    try {
+      const json = JSON.parse(text);
+      if (json && json.error && json.error.message) detail = json.error.message;
+    } catch (e) { /* 不是 JSON 就保留原文片段 */ }
+    return label + ' HTTP ' + res.status + (detail ? ' ' + detail : '');
   }
 
   /** 解析 SSE 流 */
@@ -152,6 +170,29 @@
    * 360 / 必应这种抓网页的完全不行，必须靠服务端。
    */
   const DIRECT = {
+    deepseek: async (query, key, limit) => {
+      const q = clampChars(String(query || '').trim(), 128);
+      const res = await fetch(DEEPSEEK_SEARCH_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
+        body: JSON.stringify({
+          query: q,
+          count: Math.min(limit, 50),
+          ori_question: q,
+          need_content: true
+        }),
+        signal: AbortSignal.timeout ? AbortSignal.timeout(30000) : undefined
+      });
+      if (!res.ok) throw new Error(await readErrorDetail(res, 'DeepSeek 搜索'));
+      const d = await res.json();
+      return (d.results || []).map((r) => ({
+        title: r.title || '',
+        url: r.url || '',
+        snippet: r.summary || r.snippet || '',
+        content: clampChars(r.content || '', 4000)
+      }));
+    },
+
     tavily: async (query, key, limit) => {
       const res = await fetch('https://api.tavily.com/search', {
         method: 'POST',
@@ -203,6 +244,8 @@
     if (want !== 'auto' && DIRECT[want] && key) order.push(want);
     // 兜底：用户可能只填了 key 但没切 provider，或首选源挂了
     for (const name of Object.keys(DIRECT)) {
+      // DeepSeek 搜索必须显式选择，不能把其它搜索源的 key 或 auto 的 key 发给它
+      if (name === 'deepseek') continue;
       if (!order.includes(name) && key && want === 'auto') order.push(name);
     }
 
@@ -211,7 +254,7 @@
         results: [],
         provider: 'none',
         tried,
-        errors: ['本地服务不可用，且没有可直连的搜索 Key（请到设置里填 Tavily / Serper / Exa 的 Key）']
+        errors: ['本地服务不可用，且没有可直连的搜索 Key（DeepSeek 搜索用模型 Key；Tavily / Serper / Exa 用搜索 Key）']
       };
     }
 
@@ -257,6 +300,7 @@
     const o = opts || {};
     const limit = Math.max(1, Math.min(20, Number(o.limit) || 8));
     const errors = [];
+    const timeoutMs = o.provider === 'deepseek' ? 35000 : 12000;
 
     // 1. 本地服务
     const base = String(searchBase || '').replace(/\/+$/, '');
@@ -267,7 +311,7 @@
       try {
         const res = await fetch(base + '/api/search?q=' + encodeURIComponent(query), {
           headers,
-          signal: AbortSignal.timeout ? AbortSignal.timeout(12000) : undefined
+          signal: AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : undefined
         });
         if (res.ok) {
           const out = await res.json();
@@ -286,6 +330,58 @@
     const direct = await directSearch(query, o.provider, o.key, limit);
     direct.errors = errors.concat(direct.errors);
     return direct;
+  }
+
+  /**
+   * 调 DeepSeek Fetch API 抓取单个链接的正文。
+   * 优先走本地服务（服务端可以用 DEEPSEEK_API_KEY 环境变量），
+   * 本地服务不可用或失败时再浏览器直连。
+   */
+  async function fetchUrl(url, searchBase, opts) {
+    const o = opts || {};
+    const base = String(searchBase || '').replace(/\/+$/, '');
+    const errors = [];
+
+    if (canReach(base)) {
+      try {
+        const headers = {};
+        if (o.key) headers['X-Search-Key'] = o.key;
+        const res = await fetch(base + '/api/fetch?url=' + encodeURIComponent(url), {
+          headers,
+          signal: AbortSignal.timeout ? AbortSignal.timeout(35000) : undefined
+        });
+        if (res.ok) {
+          const out = await res.json();
+          if (out && out.content) return out;
+          errors.push('本地抓取服务没有返回正文');
+        } else {
+          let detail = '';
+          try {
+            const j = await res.json();
+            if (j && j.error) detail = j.error;
+          } catch (e) { /* ignore */ }
+          errors.push('本地抓取服务' + (detail ? '：' + detail : ' HTTP ' + res.status));
+        }
+      } catch (err) {
+        errors.push('本地抓取服务不可用');
+      }
+    }
+
+    if (!o.key) {
+      throw new Error('抓取链接需要 DeepSeek API Key'
+        + (errors.length ? '（' + errors.join('；') + '）' : ''));
+    }
+
+    const res = await fetch(DEEPSEEK_FETCH_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + o.key },
+      body: JSON.stringify({ url }),
+      signal: AbortSignal.timeout ? AbortSignal.timeout(30000) : undefined
+    });
+    if (!res.ok) throw new Error(await readErrorDetail(res, 'DeepSeek 抓取'));
+    const data = await res.json();
+    if (!data || !data.content) throw new Error('DeepSeek 抓取没有返回正文');
+    return { url, title: data.title || '', content: data.content };
   }
 
   /** 拉取服务端支持的搜索源列表（服务没起时返回 null，界面用内置兜底） */
@@ -308,7 +404,7 @@
   async function checkProviders(searchBase) {
     const base = String(searchBase || 'http://localhost:3000').replace(/\/+$/, '');
     if (!canReach(base)) {
-      throw new Error('当前是公网托管版本，没有本地服务可探测。搜索会由浏览器直连 Tavily / Serper / Exa，连通性取决于你填的 Key。');
+      throw new Error('当前是公网托管版本，没有本地服务可探测。搜索会由浏览器直连 DeepSeek / Tavily / Serper / Exa，连通性取决于你填的 Key。');
     }
     const res = await fetch(base + '/api/check-providers', {
       signal: AbortSignal.timeout ? AbortSignal.timeout(45000) : undefined
@@ -325,9 +421,10 @@
       const lines = ['[' + (i + 1) + '] ' + (r.title || '(无标题)')];
       lines.push('URL: ' + (r.url || ''));
       if (r.snippet) lines.push('摘要: ' + r.snippet);
+      if (r.content) lines.push('正文: ' + r.content);
       return lines.join('\n');
     }).join('\n\n');
   }
 
-  window.AI = { chat, search, listProviders, formatSearchResults, normalizeBase };
+  window.AI = { chat, search, fetchUrl, listProviders, formatSearchResults, normalizeBase };
 })();

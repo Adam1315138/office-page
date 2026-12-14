@@ -3,10 +3,11 @@
  *
  * 设计目标：现在零配置能用，未来想接商业 API 只需在界面填个 key，不用改代码。
  *
- * 三层：
- *   1. 内置免费：bing / duckduckgo（服务端抓页面，不需要 key）
- *   2. 商业 API：tavily / serper / brave / exa（需要 key，由前端传 header 过来）
- *   3. 自定义口子：customProvider —— 想接自己的搜索服务，只改这一个函数
+ * 四层：
+ *   1. DeepSeek 官方：Search / Fetch API（复用模型 key，由前端自动传入）
+ *   2. 内置免费：bing / duckduckgo（服务端抓页面，不需要 key）
+ *   3. 商业 API：tavily / serper / brave / exa（需要 key，由前端传 header 过来）
+ *   4. 自定义口子：customProvider —— 想接自己的搜索服务，只改这一个函数
  *
  * provider 选择优先级：
  *   请求里指定的 provider（且有 key）→ 免费内置兜底
@@ -166,6 +167,109 @@ function parseDdgLite(html) {
 }
 
 /* ------------------------------------------------------------------ */
+/* DeepSeek 官方搜索与抓取（Search / Fetch API）                       */
+/* ------------------------------------------------------------------ */
+
+function deepSeekApiBase() {
+  return String(process.env.DEEPSEEK_API_BASE || 'https://api.deepseek.com').replace(/\/+$/, '');
+}
+
+function deepSeekKey(key) {
+  return String(key || process.env.DEEPSEEK_API_KEY || '').trim();
+}
+
+function clampChars(value, max) {
+  const chars = Array.from(String(value || ''));
+  return chars.length > max ? chars.slice(0, max).join('') : chars.join('');
+}
+
+async function httpErrorDetail(res, label) {
+  const text = await res.text().catch(() => '');
+  let detail = text.slice(0, 200);
+  try {
+    const json = JSON.parse(text);
+    if (json && json.error && json.error.message) detail = json.error.message;
+  } catch (e) { /* 不是 JSON 就保留原文片段 */ }
+  return label + ' HTTP ' + res.status + (detail ? ' ' + detail : '');
+}
+
+/**
+ * DeepSeek 官方 Search API。
+ * 文档：https://api-docs.deepseek.com/zh-cn/guides/search/
+ * need_content=true 会同时带回网页正文，省掉对每条结果单独抓一次。
+ */
+export async function deepSeekSearch(query, apiKey, limit = 8, opts = {}) {
+  const key = deepSeekKey(apiKey);
+  if (!key) throw new Error('缺少 DeepSeek API Key');
+
+  // Search API 的 query 上限是 128 个 Unicode 字符
+  const q = clampChars(String(query || '').trim(), 128);
+  if (!q) throw new Error('查询为空');
+  const count = Math.max(1, Math.min(50, Number(limit) || 8));
+
+  const res = await fetchWithTimeout(deepSeekApiBase() + '/v1/tools/search', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer ' + key
+    },
+    body: JSON.stringify({
+      query: q,
+      count,
+      ori_question: q,
+      need_content: true
+    })
+  }, opts.timeoutMs || 30000);
+
+  if (!res.ok) throw new Error(await httpErrorDetail(res, 'DeepSeek 搜索'));
+
+  const data = await res.json();
+  return (data.results || []).map((r) => ({
+    title: r.title || '',
+    url: r.url || '',
+    snippet: r.summary || r.snippet || '',
+    content: clampChars(r.content || '', 4000),
+    siteName: r.site_name || '',
+    date: r.date || ''
+  }));
+}
+
+/** DeepSeek 官方 Fetch API：抓取单个链接，返回 Markdown 正文 */
+export async function fetchDeepSeekPage(url, apiKey, opts = {}) {
+  const key = deepSeekKey(apiKey);
+  if (!key) throw new Error('缺少 DeepSeek API Key');
+
+  let target;
+  try {
+    target = new URL(String(url || '').trim());
+  } catch (e) {
+    throw new Error('链接格式不合法');
+  }
+  if (!/^https?:$/.test(target.protocol) || !target.host || target.username || target.password) {
+    throw new Error('只支持不含账号密码的 HTTP/HTTPS 链接');
+  }
+  if (String(target.href).length > 8192) throw new Error('链接过长');
+
+  const res = await fetchWithTimeout(deepSeekApiBase() + '/v1/tools/fetch', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer ' + key
+    },
+    body: JSON.stringify({ url: target.href })
+  }, opts.timeoutMs || 30000);
+
+  if (!res.ok) throw new Error(await httpErrorDetail(res, 'DeepSeek 抓取'));
+
+  const data = await res.json();
+  return {
+    url: target.href,
+    title: data.title || '',
+    content: clampChars(data.content || '', 20000)
+  };
+}
+
+/* ------------------------------------------------------------------ */
 /* Provider 注册表                                                      */
 /* ------------------------------------------------------------------ */
 
@@ -178,6 +282,18 @@ function parseDdgLite(html) {
  *   run(query, key, limit) => Promise<[{title,url,snippet}]>
  */
 const PROVIDERS = {
+  /* ---- 官方接口：复用模型 Key，无需另配搜索 Key ---- */
+  deepseek: {
+    id: 'deepseek',
+    label: 'DeepSeek 搜索（官方，复用模型 Key）',
+    needsKey: false,
+    usesModelKey: true,
+    keyHint: '复用上面的模型 API Key（Base URL 需要是 api.deepseek.com）',
+    async run(query, key, limit) {
+      return deepSeekSearch(query, key || process.env.DEEPSEEK_API_KEY || '', limit);
+    }
+  },
+
   so360: {
     id: 'so360',
     label: '360 搜索（免费，默认）',
@@ -545,7 +661,12 @@ export async function searchWeb(query, opts = {}) {
   // 1. 用户指定了「要 key 的源」并且填了 key —— 直接用，它比免费源稳得多
   if (requested !== 'auto' && PROVIDERS[requested]) {
     const p = PROVIDERS[requested];
-    if (!p.needsKey) {
+    const requiresKey = !!(p.needsKey || p.usesModelKey);
+    // DeepSeek 搜索复用模型 Key；其它商业源用界面单独填的搜索 Key。
+    // 服务端也允许用环境变量 DEEPSEEK_API_KEY，方便命令行/自建服务直接调用。
+    const providerKey = key || (p.id === 'deepseek' ? String(process.env.DEEPSEEK_API_KEY || '').trim() : '');
+
+    if (!requiresKey) {
       // 指定了一个免费源：先单独试它，失败再走竞速
       tried.push(requested);
       try {
@@ -557,10 +678,10 @@ export async function searchWeb(query, opts = {}) {
       } catch (err) {
         errors.push(p.label + '：' + (err && err.message ? err.message : String(err)));
       }
-    } else if (key) {
+    } else if (providerKey) {
       tried.push(requested);
       try {
-        const results = await p.run(q, key, limit);
+        const results = await p.run(q, providerKey, limit);
         if (results && results.length) {
           return { results, provider: requested, tried, errors };
         }
@@ -586,6 +707,7 @@ export function listProviders() {
     id: p.id,
     label: p.label,
     needsKey: p.needsKey,
+    usesModelKey: !!p.usesModelKey,
     keyHint: p.keyHint || ''
   }));
 }
@@ -600,6 +722,12 @@ export function listProviders() {
  * 超时/连接失败才是真的不通。
  */
 const PROBES = {
+  deepseek: () => ({
+    method: 'POST',
+    url: deepSeekApiBase() + '/v1/tools/search',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ query: 'test', count: 1 })
+  }),
   so360: () => ({ method: 'GET', url: 'https://www.so.com/s?q=test' }),
   bingrss: () => ({ method: 'GET', url: 'https://www.bing.com/search?format=rss&q=test' }),
   bing: () => ({ method: 'GET', url: 'https://www.bing.com/search?q=test' }),
@@ -665,6 +793,7 @@ export async function checkProviders() {
         id: p.id,
         label: p.label,
         needsKey: p.needsKey,
+        usesModelKey: !!p.usesModelKey,
         reachable: info.reachable,
         status: res.status,
         note: info.note,

@@ -1,10 +1,11 @@
 /**
  * Office Copilot 本地服务
  *
- * 一个进程干三件事：
+ * 一个进程干这几件事：
  *   1. 托管加载项静态页面（public/）
  *   2. /api/search            —— 服务端抓取/调用搜索 API，返回 JSON
- *   3. /api/search-providers  —— 告诉界面有哪些搜索源可选
+ *   3. /api/fetch             —— 调 DeepSeek Fetch API 抓取单个链接正文
+ *   4. /api/search-providers  —— 告诉界面有哪些搜索源可选
  *
  * 为什么搜索放服务端：Office 加载项是普通网页，直接请求搜索站会被 CORS 拦；
  * 服务端没这个限制，所以默认零配置就能搜。
@@ -19,7 +20,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import { searchWeb, listProviders, checkProviders } from './search.mjs';
+import { searchWeb, listProviders, checkProviders, fetchDeepSeekPage } from './search.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, 'public');
@@ -209,6 +210,27 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  /* ---- 抓取链接（DeepSeek Fetch API）---- */
+  if (pathname === '/api/fetch') {
+    const target = url.searchParams.get('url') || '';
+    const key = req.headers['x-search-key'] || url.searchParams.get('key') || '';
+    if (!target) {
+      sendJson(res, 400, { error: '缺少 ?url= 参数' });
+      return;
+    }
+
+    const t0 = Date.now();
+    try {
+      const page = await fetchDeepSeekPage(target, key);
+      console.log('[fetch] ' + target.slice(0, 80) + ' → ' + page.content.length + ' 字'
+        + ' | ' + (Date.now() - t0) + 'ms');
+      sendJson(res, 200, page);
+    } catch (err) {
+      sendJson(res, 502, { error: String((err && err.message) || err) });
+    }
+    return;
+  }
+
   /* ---- 健康检查 ---- */
   if (pathname === '/api/health') {
     sendJson(res, 200, {
@@ -237,7 +259,9 @@ server.listen(PORT, '127.0.0.1', () => {
   console.log('  Office Copilot 已启动');
   console.log('  加载项地址: http://localhost:' + PORT + '/taskpane.html');
   console.log('  搜索接口:   http://localhost:' + PORT + '/api/search?q=测试');
-  console.log('  可用搜索源: ' + listProviders().map((p) => p.id + (p.needsKey ? '(需key)' : '')).join(', '));
+  console.log('  抓取接口:   http://localhost:' + PORT + '/api/fetch?url=https://example.com');
+  console.log('  可用搜索源: ' + listProviders().map((p) => p.id
+    + (p.usesModelKey ? '(复用模型Key)' : p.needsKey ? '(需key)' : '')).join(', '));
   console.log('');
   console.log('  使用期间请保持这个窗口不要关。按 Ctrl+C 停止。');
   console.log('');
